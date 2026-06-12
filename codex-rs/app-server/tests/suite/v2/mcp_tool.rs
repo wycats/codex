@@ -20,6 +20,7 @@ use codex_app_server_protocol::McpServerElicitationRequestParams;
 use codex_app_server_protocol::McpServerElicitationRequestResponse;
 use codex_app_server_protocol::McpServerToolCallParams;
 use codex_app_server_protocol::McpServerToolCallResponse;
+use codex_app_server_protocol::McpToolCallProgressNotification;
 use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerRequest;
@@ -63,6 +64,9 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const TEST_SERVER_NAME: &str = "tool_server";
 const TEST_TOOL_NAME: &str = "echo_tool";
 const LARGE_RESPONSE_MESSAGE: &str = "large";
+const PROGRESS_TRIGGER_MESSAGE: &str = "progress";
+const PROGRESS_STEPS: u64 = 3;
+const PROGRESS_NOTIFICATION_TEST_DELAY: Duration = Duration::from_millis(125);
 const ELICITATION_TRIGGER_MESSAGE: &str = "confirm";
 const ELICITATION_MESSAGE: &str = "Allow this request?";
 const URL_ELICITATION_TRIGGER_MESSAGE: &str = "auth";
@@ -533,6 +537,126 @@ url = "{mcp_server_url}/mcp"
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_tool_call_forwards_progress_notifications() -> Result<()> {
+    let call_id = "call-progress-mcp";
+    let namespace = format!("mcp__{TEST_SERVER_NAME}");
+    let responses = vec![
+        responses::sse(vec![
+            responses::ev_response_created("resp-1"),
+            responses::ev_function_call_with_namespace(
+                call_id,
+                &namespace,
+                TEST_TOOL_NAME,
+                &serde_json::to_string(&json!({
+                    "message": PROGRESS_TRIGGER_MESSAGE,
+                }))?,
+            ),
+            responses::ev_completed("resp-1"),
+        ]),
+        create_final_assistant_message_sse_response("done")?,
+    ];
+    let responses_server = create_mock_responses_server_sequence(responses).await;
+    let (mcp_server_url, mcp_server_handle) = start_mcp_server().await?;
+    let codex_home = TempDir::new()?;
+    write_mock_responses_config_toml(
+        codex_home.path(),
+        &responses_server.uri(),
+        &BTreeMap::new(),
+        /*auto_compact_limit*/ 1_000_000,
+        /*requires_openai_auth*/ None,
+        "mock_provider",
+        "compact",
+    )?;
+
+    let config_path = codex_home.path().join("config.toml");
+    let mut config_toml = std::fs::read_to_string(&config_path)?;
+    config_toml.push_str(&format!(
+        r#"
+[mcp_servers.{TEST_SERVER_NAME}]
+url = "{mcp_server_url}/mcp"
+"#
+    ));
+    std::fs::write(config_path, config_toml)?;
+
+    let mut mcp = TestAppServer::new(codex_home.path()).await?;
+    timeout(DEFAULT_READ_TIMEOUT, mcp.initialize()).await??;
+
+    let thread_start_id = mcp
+        .send_thread_start_request(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let thread_start_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_response_message(RequestId::Integer(thread_start_id)),
+    )
+    .await??;
+    let ThreadStartResponse { thread, .. } = to_response(thread_start_resp)?;
+
+    let turn_start_id = mcp
+        .send_turn_start_request(TurnStartParams {
+            thread_id: thread.id.clone(),
+            client_user_message_id: None,
+            input: vec![V2UserInput::Text {
+                text: "Call the progress MCP tool".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let turn_start_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_response_message(RequestId::Integer(turn_start_id)),
+    )
+    .await??;
+    let TurnStartResponse { turn, .. } = to_response(turn_start_resp)?;
+
+    let mut progress_messages = Vec::new();
+    while progress_messages.len() < PROGRESS_STEPS as usize {
+        let notification = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_notification_message("item/mcpToolCall/progress"),
+        )
+        .await??;
+        let params = notification
+            .params
+            .expect("progress notification should carry params");
+        let progress: McpToolCallProgressNotification = serde_json::from_value(params)?;
+        assert_eq!(progress.thread_id, thread.id);
+        assert_eq!(progress.turn_id, turn.id);
+        assert_eq!(progress.item_id, call_id);
+        progress_messages.push(progress.message);
+    }
+    assert_eq!(
+        progress_messages,
+        vec![
+            "step 1".to_string(),
+            "step 2".to_string(),
+            "step 3".to_string(),
+        ]
+    );
+
+    let completed = wait_for_mcp_tool_call_completed(&mut mcp, call_id).await?;
+    let ThreadItem::McpToolCall { id, status, .. } = completed.item else {
+        panic!("expected completed MCP tool call item");
+    };
+    assert_eq!(id, call_id);
+    assert_eq!(status, McpToolCallStatus::Completed);
+
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    mcp_server_handle.abort();
+    let _ = mcp_server_handle.await;
+
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 struct ToolAppsMcpServer;
 
@@ -600,6 +724,32 @@ impl ServerHandler for ToolAppsMcpServer {
             }));
             result.content = vec![Content::text(large_text)];
             result.meta = Some(meta);
+            return Ok(result);
+        }
+
+        if message == PROGRESS_TRIGGER_MESSAGE {
+            let progress_token = context
+                .meta
+                .get_progress_token()
+                .ok_or_else(|| rmcp::ErrorData::invalid_params("missing progress token", None))?;
+            for step in 1..=PROGRESS_STEPS {
+                context
+                    .peer
+                    .notify_progress(rmcp::model::ProgressNotificationParam {
+                        progress_token: progress_token.clone(),
+                        progress: step as f64,
+                        total: Some(PROGRESS_STEPS as f64),
+                        message: Some(format!("step {step}")),
+                    })
+                    .await
+                    .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))?;
+                // rmcp sends notifications on spawned tasks, so back-to-back
+                // sends can reach the wire out of order. Pace them like a real
+                // long-running tool would so the test can assert ordering.
+                tokio::time::sleep(PROGRESS_NOTIFICATION_TEST_DELAY).await;
+            }
+            let mut result = CallToolResult::structured(json!({ "steps": PROGRESS_STEPS }));
+            result.content = vec![Content::text("progress done")];
             return Ok(result);
         }
 

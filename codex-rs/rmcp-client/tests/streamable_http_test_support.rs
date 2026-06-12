@@ -171,6 +171,7 @@ pub(crate) async fn call_echo_tool(
             Some(json!({ "message": message })),
             /*meta*/ None,
             Some(Duration::from_secs(5)),
+            /*progress_notification*/ None,
         )
         .await
 }

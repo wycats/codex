@@ -16,6 +16,7 @@ use codex_protocol::mcp_approval_meta::TOOL_DESCRIPTION_KEY as MCP_ELICITATION_T
 use codex_protocol::mcp_approval_meta::TOOL_NAME_KEY as MCP_ELICITATION_TOOL_NAME_KEY;
 use codex_protocol::mcp_approval_meta::TOOL_PARAMS_KEY as MCP_ELICITATION_TOOL_PARAMS_KEY;
 use codex_protocol::mcp_approval_meta::TOOL_TITLE_KEY as MCP_ELICITATION_TOOL_TITLE_KEY;
+use codex_rmcp_client::SendProgressNotification;
 use rmcp::model::CreateElicitationRequestParams;
 use rmcp::model::ElicitationAction;
 use rmcp::model::Meta;
@@ -272,11 +273,12 @@ impl Session {
         tool: &str,
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
+        on_progress: Option<SendProgressNotification>,
     ) -> anyhow::Result<CallToolResult> {
         self.services
             .mcp_connection_manager
             .load_full()
-            .call_tool(server, tool, arguments, meta)
+            .call_tool(server, tool, arguments, meta, on_progress)
             .await
     }
 

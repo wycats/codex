@@ -588,7 +588,7 @@ impl CodexThread {
     ) -> anyhow::Result<CallToolResult> {
         self.codex
             .session
-            .call_tool(server, tool, arguments, meta)
+            .call_tool(server, tool, arguments, meta, /*on_progress*/ None)
             .await
     }
 

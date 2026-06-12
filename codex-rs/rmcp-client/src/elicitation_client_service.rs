@@ -3,9 +3,13 @@ use std::sync::Arc;
 use rmcp::RoleClient;
 use rmcp::model::ClientInfo;
 use rmcp::model::ClientResult;
+use rmcp::model::ConstString;
 use rmcp::model::CustomResult;
 use rmcp::model::ElicitationAction;
 use rmcp::model::Meta;
+use rmcp::model::Notification;
+use rmcp::model::ProgressNotificationMethod;
+use rmcp::model::ProgressNotificationParam;
 use rmcp::model::RequestParamsMeta;
 use rmcp::model::ServerNotification;
 use rmcp::model::ServerRequest;
@@ -45,6 +49,12 @@ impl ElicitationClientService {
             send_elicitation,
             pause_state,
         }
+    }
+
+    pub(crate) fn progress_dispatcher(
+        &self,
+    ) -> rmcp::handler::client::progress::ProgressDispatcher {
+        self.handler.progress_dispatcher()
     }
 
     async fn create_elicitation(
@@ -94,6 +104,29 @@ impl Service<RoleClient> for ElicitationClientService {
         notification: ServerNotification,
         context: NotificationContext<RoleClient>,
     ) -> Result<(), rmcp::ErrorData> {
+        // This workspace enables serde_json's `arbitrary_precision` feature,
+        // which breaks numeric fields inside rmcp's untagged
+        // `ServerNotification` enum: `ProgressNotification` fails to
+        // deserialize (its `progressToken` rejects the buffered number) and
+        // the message falls through to `CustomNotification`. Re-parse those
+        // here so progress notifications still reach `on_progress`.
+        let notification = match notification {
+            ServerNotification::CustomNotification(custom)
+                if custom.method == ProgressNotificationMethod::VALUE =>
+            {
+                match custom
+                    .params
+                    .clone()
+                    .map(serde_json::from_value::<ProgressNotificationParam>)
+                {
+                    Some(Ok(params)) => {
+                        ServerNotification::ProgressNotification(Notification::new(params))
+                    }
+                    Some(Err(_)) | None => ServerNotification::CustomNotification(custom),
+                }
+            }
+            other => other,
+        };
         <LoggingClientHandler as Service<RoleClient>>::handle_notification(
             &self.handler,
             notification,

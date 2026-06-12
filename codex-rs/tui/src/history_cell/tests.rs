@@ -1189,6 +1189,59 @@ fn active_mcp_tool_call_snapshot() {
 }
 
 #[test]
+fn active_mcp_tool_call_with_progress_snapshot() {
+    let invocation = McpInvocation {
+        server: "search".into(),
+        tool: "find_docs".into(),
+        arguments: Some(json!({
+            "query": "ratatui styling",
+            "limit": 3,
+        })),
+    };
+
+    let mut cell = new_active_mcp_tool_call(
+        "call-progress".into(),
+        invocation,
+        /*animations_enabled*/ false,
+    );
+    cell.set_status_message("Indexing styles.md (2/3)".to_string());
+    let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");
+
+    insta::assert_snapshot!(rendered);
+}
+
+#[test]
+fn mcp_tool_call_progress_cleared_on_complete() {
+    let invocation = McpInvocation {
+        server: "search".into(),
+        tool: "find_docs".into(),
+        arguments: Some(json!({"query": "raw mode"})),
+    };
+    let result = CallToolResult {
+        content: vec![text_block("done")],
+        is_error: None,
+        structured_content: None,
+        meta: None,
+    };
+    let mut cell = new_active_mcp_tool_call(
+        "call-progress-clear".to_string(),
+        invocation,
+        /*animations_enabled*/ false,
+    );
+    cell.set_status_message("almost there".to_string());
+    assert!(
+        cell.complete(Duration::from_millis(1), Ok(result))
+            .is_none()
+    );
+
+    let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");
+    assert!(
+        !rendered.contains("almost there"),
+        "progress text should be dropped once the call completes: {rendered}"
+    );
+}
+
+#[test]
 fn mcp_inventory_loading_snapshot() {
     let cell = new_mcp_inventory_loading(/*animations_enabled*/ true);
     let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");

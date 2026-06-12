@@ -12,6 +12,7 @@ use crate::protocol::v2::DynamicToolCallStatus;
 use crate::protocol::v2::FileChangePatchUpdatedNotification;
 use crate::protocol::v2::ItemCompletedNotification;
 use crate::protocol::v2::ItemStartedNotification;
+use crate::protocol::v2::McpToolCallProgressNotification;
 use crate::protocol::v2::PlanDeltaNotification;
 use crate::protocol::v2::ReasoningSummaryPartAddedNotification;
 use crate::protocol::v2::ReasoningSummaryTextDeltaNotification;
@@ -441,6 +442,14 @@ pub fn item_event_to_server_notification(
                     delta,
                 },
             )
+        }
+        EventMsg::McpToolCallProgress(progress_event) => {
+            ServerNotification::McpToolCallProgress(McpToolCallProgressNotification {
+                thread_id,
+                turn_id,
+                item_id: progress_event.call_id,
+                message: progress_event.message,
+            })
         }
         EventMsg::TerminalInteraction(terminal_event) => {
             ServerNotification::TerminalInteraction(TerminalInteractionNotification {

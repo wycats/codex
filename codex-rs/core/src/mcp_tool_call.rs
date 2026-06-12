@@ -65,7 +65,9 @@ use codex_protocol::mcp_approval_meta::TOOL_PARAMS_KEY as MCP_TOOL_APPROVAL_TOOL
 use codex_protocol::mcp_approval_meta::TOOL_TITLE_KEY as MCP_TOOL_APPROVAL_TOOL_TITLE_KEY;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::McpInvocation;
+use codex_protocol::protocol::McpToolCallProgressEvent;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputArgs;
@@ -74,11 +76,13 @@ use codex_protocol::request_user_input::RequestUserInputQuestionOption;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_rmcp_client::ElicitationAction;
 use codex_rmcp_client::ElicitationResponse;
+use codex_rmcp_client::SendProgressNotification;
 use codex_rollout::state_db;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::truncate_text;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
+use rmcp::model::ProgressNotificationParam;
 use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde::Serialize;
@@ -200,6 +204,11 @@ pub(crate) async fn handle_mcp_tool_call(
     let connector_name = metadata
         .as_ref()
         .and_then(|metadata| metadata.connector_name.clone());
+    let progress_sender = build_mcp_tool_call_progress_sender(
+        Arc::clone(&sess),
+        Arc::clone(turn_context),
+        call_id.clone(),
+    );
 
     notify_mcp_tool_call_started(
         sess.as_ref(),
@@ -232,6 +241,7 @@ pub(crate) async fn handle_mcp_tool_call(
                     invocation,
                     metadata.as_ref(),
                     item_metadata,
+                    progress_sender,
                 )
                 .await;
             }
@@ -287,6 +297,7 @@ pub(crate) async fn handle_mcp_tool_call(
         invocation,
         metadata.as_ref(),
         item_metadata,
+        progress_sender,
     )
     .await
 }
@@ -309,6 +320,7 @@ async fn handle_approved_mcp_tool_call(
     invocation: McpInvocation,
     metadata: Option<&McpToolApprovalMetadata>,
     item_metadata: McpToolCallItemMetadata,
+    progress_sender: SendProgressNotification,
 ) -> HandledMcpToolCall {
     let server = invocation.server.clone();
     maybe_mark_thread_memory_mode_polluted(sess, turn_context, &server).await;
@@ -349,6 +361,7 @@ async fn handle_approved_mcp_tool_call(
             rewritten_arguments,
             metadata,
             request_meta,
+            Some(progress_sender),
         )
         .await;
         record_mcp_result_span_telemetry(&Span::current(), result.as_ref().ok());
@@ -544,6 +557,79 @@ fn truncate_str_to_char_boundary(value: &str, max_chars: usize) -> &str {
     }
 }
 
+const MCP_TOOL_CALL_PROGRESS_MESSAGE_MAX_CHARS: usize = 256;
+
+/// Builds the callback that forwards MCP `notifications/progress` for this
+/// tool call to the session event stream as `McpToolCallProgress` events.
+fn build_mcp_tool_call_progress_sender(
+    sess: Arc<Session>,
+    turn_context: Arc<TurnContext>,
+    call_id: String,
+) -> SendProgressNotification {
+    Arc::new(move |notification: ProgressNotificationParam| {
+        let sess = Arc::clone(&sess);
+        let turn_context = Arc::clone(&turn_context);
+        let call_id = call_id.clone();
+        Box::pin(async move {
+            if let Some(message) = format_mcp_tool_call_progress_message(&notification) {
+                sess.send_event(
+                    turn_context.as_ref(),
+                    EventMsg::McpToolCallProgress(McpToolCallProgressEvent { call_id, message }),
+                )
+                .await;
+            }
+        })
+    })
+}
+
+/// Renders a progress notification as a single line of user-visible status
+/// text. Prefers the server-provided message; falls back to numeric progress.
+fn format_mcp_tool_call_progress_message(
+    notification: &ProgressNotificationParam,
+) -> Option<String> {
+    if let Some(message) = notification.message.as_deref() {
+        let trimmed = message.trim();
+        if !trimmed.is_empty() {
+            let sanitized: String = trimmed
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            return Some(
+                truncate_str_to_char_boundary(&sanitized, MCP_TOOL_CALL_PROGRESS_MESSAGE_MAX_CHARS)
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Some(total) = notification.total
+        && notification.progress.is_finite()
+        && total.is_finite()
+        && total > 0.0
+    {
+        return Some(format!(
+            "{} / {}",
+            format_mcp_progress_value(notification.progress),
+            format_mcp_progress_value(total),
+        ));
+    }
+
+    notification.progress.is_finite().then(|| {
+        format!(
+            "Progress: {}",
+            format_mcp_progress_value(notification.progress)
+        )
+    })
+}
+
+fn format_mcp_progress_value(value: f64) -> String {
+    let formatted = format!("{value:.2}");
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_mcp_tool_call(
     sess: &Session,
     turn_context: &TurnContext,
@@ -552,6 +638,7 @@ async fn execute_mcp_tool_call(
     rewritten_arguments: Option<JsonValue>,
     metadata: Option<&McpToolApprovalMetadata>,
     request_meta: Option<JsonValue>,
+    progress_sender: Option<SendProgressNotification>,
 ) -> Result<CallToolResult, String> {
     let request_meta = with_mcp_tool_call_thread_id_meta(request_meta, &sess.thread_id.to_string());
     let request_meta = augment_mcp_tool_request_meta_with_sandbox_state(
@@ -573,6 +660,7 @@ async fn execute_mcp_tool_call(
             &invocation.tool,
             rewritten_arguments,
             request_meta,
+            progress_sender,
         )
         .await
         .map_err(|e| format!("tool call error: {e:?}"))?;

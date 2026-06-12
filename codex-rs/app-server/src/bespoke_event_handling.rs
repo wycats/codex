@@ -841,6 +841,7 @@ pub(crate) async fn apply_bespoke_event_handling(
             // App-server v2 receives the canonical TurnItem::McpToolCall lifecycle instead.
         }
         msg @ (EventMsg::DynamicToolCallResponse(_)
+        | EventMsg::McpToolCallProgress(_)
         | EventMsg::CollabAgentSpawnBegin(_)
         | EventMsg::CollabAgentSpawnEnd(_)
         | EventMsg::CollabAgentInteractionBegin(_)

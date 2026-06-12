@@ -30,6 +30,7 @@ pub(crate) struct McpToolCallCell {
     start_time: Instant,
     duration: Option<Duration>,
     result: Option<Result<codex_protocol::mcp::CallToolResult, String>>,
+    status_message: Option<String>,
     animations_enabled: bool,
 }
 
@@ -52,12 +53,19 @@ impl McpToolCallCell {
             start_time: Instant::now(),
             duration: None,
             result: None,
+            status_message: None,
             animations_enabled,
         }
     }
 
     pub(crate) fn call_id(&self) -> &str {
         &self.call_id
+    }
+
+    /// Update the in-flight progress message shown under the invocation line.
+    /// Cleared automatically when the call completes.
+    pub(crate) fn set_status_message(&mut self, message: String) {
+        self.status_message = Some(message);
     }
 
     pub(crate) fn complete(
@@ -69,6 +77,7 @@ impl McpToolCallCell {
             .map(|cell| Box::new(cell) as Box<dyn HistoryCell>);
         self.duration = Some(duration);
         self.result = Some(result);
+        self.status_message = None;
         image_cell
     }
 
@@ -163,6 +172,21 @@ impl HistoryCell for McpToolCallCell {
         // Reserve four columns for the tree prefix ("  └ "/"    ") and ensure the wrapper still has at least one cell to work with.
         let detail_wrap_width = (width as usize).saturating_sub(4).max(1);
 
+        // While the call is running, surface the server's latest progress
+        // message. Once a result arrives it replaces the status line.
+        if self.result.is_none()
+            && let Some(message) = &self.status_message
+        {
+            let status_line = Line::from(message.clone().dim().italic());
+            let wrapped = adaptive_wrap_line(
+                &status_line,
+                RtOptions::new(detail_wrap_width)
+                    .initial_indent("".into())
+                    .subsequent_indent("    ".into()),
+            );
+            detail_lines.extend(wrapped.iter().map(line_to_static));
+        }
+
         if let Some(result) = &self.result {
             match result {
                 Ok(codex_protocol::mcp::CallToolResult { content, .. }) => {
@@ -222,6 +246,12 @@ impl HistoryCell for McpToolCallCell {
             "{header_text} {}",
             format_mcp_invocation(self.invocation.clone())
         ))];
+
+        if self.result.is_none()
+            && let Some(message) = &self.status_message
+        {
+            lines.push(Line::from(message.clone()));
+        }
 
         if let Some(result) = &self.result {
             match result {

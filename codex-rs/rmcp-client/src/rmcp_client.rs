@@ -16,6 +16,7 @@ use codex_client::maybe_build_rustls_client_config_with_custom_ca;
 use codex_config::types::McpServerEnvVar;
 use codex_exec_server::HttpClient;
 use futures::FutureExt;
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use oauth2::TokenResponse;
 use reqwest::header::AUTHORIZATION;
@@ -36,6 +37,7 @@ use rmcp::model::ListResourceTemplatesResult;
 use rmcp::model::ListResourcesResult;
 use rmcp::model::ListToolsResult;
 use rmcp::model::PaginatedRequestParams;
+use rmcp::model::ProgressNotificationParam;
 use rmcp::model::ReadResourceRequestParams;
 use rmcp::model::ReadResourceResult;
 use rmcp::model::RequestId;
@@ -284,6 +286,13 @@ impl From<ElicitationResponse> for CreateElicitationResult {
 pub type SendElicitation = Box<
     dyn Fn(RequestId, Elicitation) -> BoxFuture<'static, Result<ElicitationResponse>> + Send + Sync,
 >;
+
+/// Callback invoked for each MCP progress notification observed while a tool
+/// call issued by this client is in flight.
+pub type SendProgressNotification =
+    Arc<dyn Fn(ProgressNotificationParam) -> BoxFuture<'static, ()> + Send + Sync>;
+
+const MCP_PROGRESS_NOTIFICATION_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct ToolWithConnectorId {
     pub tool: Tool,
@@ -579,6 +588,7 @@ impl RmcpClient {
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
         timeout: Option<Duration>,
+        progress_notification: Option<SendProgressNotification>,
     ) -> Result<CallToolResult> {
         self.refresh_oauth_if_needed().await;
         let arguments = match arguments {
@@ -599,16 +609,25 @@ impl RmcpClient {
             }
             None => None,
         };
+        let progress_dispatcher = self
+            .initialize_context
+            .lock()
+            .await
+            .as_ref()
+            .map(|context| context.client_service.progress_dispatcher())
+            .ok_or_else(|| anyhow!("client not initialized"))?;
         let mut rmcp_params = CallToolRequestParams::new(name);
         rmcp_params.arguments = arguments;
         let result = self
             .run_service_operation("tools/call", timeout, move |service| {
                 let rmcp_params = rmcp_params.clone();
                 let meta = meta.clone();
+                let progress_dispatcher = progress_dispatcher.clone();
+                let progress_notification = progress_notification.clone();
                 async move {
                     let mut options = rmcp::service::PeerRequestOptions::no_options();
                     options.meta = meta;
-                    let result = service
+                    let handle = service
                         .peer()
                         .send_request_with_option(
                             ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
@@ -616,9 +635,80 @@ impl RmcpClient {
                             )),
                             options,
                         )
-                        .await?
-                        .await_response()
                         .await?;
+                    let result = if let Some(progress_notification) = progress_notification {
+                        // The peer assigns a progress token to every outgoing
+                        // request; forward matching notifications while we
+                        // wait for the response.
+                        let mut progress_subscriber = progress_dispatcher
+                            .subscribe(handle.progress_token.clone())
+                            .await;
+                        // rmcp handles each incoming notification on its own
+                        // spawned task, so closely spaced notifications can
+                        // reach us out of order. Drop stale numeric regressions,
+                        // but keep same-progress updates when the text changes.
+                        let mut last_progress: Option<f64> = None;
+                        let mut last_progress_message: Option<String> = None;
+                        let mut last_progress_forwarded_at: Option<Instant> = None;
+                        let mut pending_progress_notification: Option<ProgressNotificationParam> =
+                            None;
+                        let mut response = handle.await_response().boxed();
+                        loop {
+                            let last_forwarded_at = last_progress_forwarded_at;
+                            let flush_pending_after_interval = async move {
+                                if let Some(last_forwarded_at) = last_forwarded_at {
+                                    time::sleep(
+                                        MCP_PROGRESS_NOTIFICATION_MIN_INTERVAL
+                                            .saturating_sub(last_forwarded_at.elapsed()),
+                                    )
+                                    .await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            };
+                            tokio::pin!(flush_pending_after_interval);
+                            tokio::select! {
+                                result = &mut response => {
+                                    if let Some(notification) = pending_progress_notification.take() {
+                                        progress_notification(notification).await;
+                                    }
+                                    break result?;
+                                },
+                                notification = progress_subscriber.next() => {
+                                    if let Some(notification) = notification {
+                                        if last_progress.is_some_and(|last| notification.progress < last) {
+                                            continue;
+                                        }
+                                        if last_progress.is_some_and(|last| notification.progress == last)
+                                            && last_progress_message.as_deref() == notification.message.as_deref()
+                                        {
+                                            continue;
+                                        }
+                                        last_progress = Some(notification.progress);
+                                        last_progress_message = notification.message.clone();
+                                        if last_progress_forwarded_at.is_none_or(|forwarded_at| {
+                                            forwarded_at.elapsed()
+                                                >= MCP_PROGRESS_NOTIFICATION_MIN_INTERVAL
+                                        }) {
+                                            pending_progress_notification = None;
+                                            progress_notification(notification).await;
+                                            last_progress_forwarded_at = Some(Instant::now());
+                                        } else {
+                                            pending_progress_notification = Some(notification);
+                                        }
+                                    }
+                                }
+                                _ = &mut flush_pending_after_interval, if pending_progress_notification.is_some() => {
+                                    if let Some(notification) = pending_progress_notification.take() {
+                                        progress_notification(notification).await;
+                                        last_progress_forwarded_at = Some(Instant::now());
+                                    }
+                                },
+                            }
+                        }
+                    } else {
+                        handle.await_response().await?
+                    };
                     match result {
                         ServerResult::CallToolResult(result) => Ok(result),
                         _ => Err(rmcp::service::ServiceError::UnexpectedResponse),

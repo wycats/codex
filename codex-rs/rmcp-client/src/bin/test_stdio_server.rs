@@ -16,6 +16,7 @@ use rmcp::model::ListResourceTemplatesResult;
 use rmcp::model::ListResourcesResult;
 use rmcp::model::ListToolsResult;
 use rmcp::model::PaginatedRequestParams;
+use rmcp::model::ProgressNotificationParam;
 use rmcp::model::RawResource;
 use rmcp::model::RawResourceTemplate;
 use rmcp::model::ReadResourceRequestParams;
@@ -71,6 +72,7 @@ impl TestToolServer {
             Self::cwd_tool(),
             Self::sync_tool(),
             Self::sync_readonly_tool(),
+            Self::progress_tool(),
             Self::image_tool(),
             Self::image_scenario_tool(),
             sandbox_meta_tool,
@@ -88,6 +90,25 @@ impl TestToolServer {
         Self::build_echo_tool(
             "echo",
             "Echo back the provided message and include environment data.",
+        )
+    }
+
+    fn progress_tool() -> Tool {
+        #[expect(clippy::expect_used)]
+        let schema: JsonObject = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "steps": { "type": "integer", "minimum": 1 },
+                "repeat_progress": { "type": "boolean" }
+            },
+            "additionalProperties": false
+        }))
+        .expect("progress tool schema should deserialize");
+
+        Tool::new(
+            Cow::Borrowed("progress"),
+            Cow::Borrowed("Emit progress notifications before completing."),
+            Arc::new(schema),
         )
     }
 
@@ -332,6 +353,18 @@ struct EchoArgs {
     env_var: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ProgressArgs {
+    #[serde(default = "default_progress_steps")]
+    steps: u64,
+    #[serde(default)]
+    repeat_progress: bool,
+}
+
+fn default_progress_steps() -> u64 {
+    3
+}
+
 const DEFAULT_SYNC_TIMEOUT_MS: u64 = 1_000;
 
 static SYNC_BARRIERS: OnceLock<tokio::sync::Mutex<HashMap<String, SyncBarrierState>>> =
@@ -545,6 +578,40 @@ impl ServerHandler for TestToolServer {
             "sync_readonly" => {
                 let args = Self::parse_call_args::<SyncArgs>(&request, "sync_readonly")?;
                 Self::sync_result(args).await
+            }
+            "progress" => {
+                let args = match request.arguments {
+                    Some(arguments) => serde_json::from_value(serde_json::Value::Object(
+                        arguments.into_iter().collect(),
+                    ))
+                    .map_err(|err| McpError::invalid_params(err.to_string(), None))?,
+                    None => ProgressArgs {
+                        steps: default_progress_steps(),
+                        repeat_progress: false,
+                    },
+                };
+                let progress_token = context.meta.get_progress_token().ok_or_else(|| {
+                    McpError::invalid_params("missing progress token for progress tool", None)
+                })?;
+                for step in 1..=args.steps {
+                    context
+                        .peer
+                        .notify_progress(ProgressNotificationParam {
+                            progress_token: progress_token.clone(),
+                            progress: if args.repeat_progress {
+                                1.0
+                            } else {
+                                step as f64
+                            },
+                            total: Some(args.steps as f64),
+                            message: Some(format!("step {step}")),
+                        })
+                        .await
+                        .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+                    sleep(Duration::from_millis(125)).await;
+                }
+
+                Ok(Self::structured_result(json!({ "steps": args.steps })))
             }
             other => Err(McpError::invalid_params(
                 format!("unknown tool: {other}"),

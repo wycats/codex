@@ -65,6 +65,23 @@ impl ChatWidget {
         );
     }
 
+    /// Update the in-flight MCP tool call cell with server-reported progress
+    /// text. Progress is transient UI state: it only applies while the call's
+    /// cell is still the active cell, and it is dropped otherwise.
+    pub(super) fn on_mcp_tool_call_progress(&mut self, item_id: String, message: String) {
+        if let Some(cell) = self
+            .transcript
+            .active_cell
+            .as_mut()
+            .and_then(|cell| cell.as_any_mut().downcast_mut::<McpToolCallCell>())
+            && cell.call_id() == item_id
+        {
+            cell.set_status_message(message);
+            self.bump_active_cell_revision();
+            self.request_redraw();
+        }
+    }
+
     pub(super) fn on_web_search_begin(&mut self, call_id: String) {
         self.record_visible_turn_activity();
         self.flush_answer_stream_with_separator();

@@ -128,6 +128,81 @@ fn prompt_options(
     }
 }
 
+fn progress_notification(
+    progress: f64,
+    total: Option<f64>,
+    message: Option<&str>,
+) -> rmcp::model::ProgressNotificationParam {
+    rmcp::model::ProgressNotificationParam {
+        progress_token: rmcp::model::ProgressToken(rmcp::model::NumberOrString::String(
+            "token".into(),
+        )),
+        progress,
+        total,
+        message: message.map(str::to_string),
+    }
+}
+
+#[test]
+fn mcp_tool_progress_prefers_server_message() {
+    assert_eq!(
+        format_mcp_tool_call_progress_message(&progress_notification(
+            1.0,
+            Some(3.0),
+            Some(" indexing files "),
+        )),
+        Some("indexing files".to_string())
+    );
+}
+
+#[test]
+fn mcp_tool_progress_formats_numeric_fallback() {
+    assert_eq!(
+        format_mcp_tool_call_progress_message(&progress_notification(2.0, Some(5.0), None)),
+        Some("2 / 5".to_string())
+    );
+}
+
+#[test]
+fn mcp_tool_progress_formats_progress_without_total() {
+    assert_eq!(
+        format_mcp_tool_call_progress_message(&progress_notification(0.25, None, None)),
+        Some("Progress: 0.25".to_string())
+    );
+}
+
+#[test]
+fn mcp_tool_progress_strips_control_characters() {
+    assert_eq!(
+        format_mcp_tool_call_progress_message(&progress_notification(
+            1.0,
+            None,
+            Some("line one\x1b[31m\nline two"),
+        )),
+        Some("line one [31m line two".to_string())
+    );
+}
+
+#[test]
+fn mcp_tool_progress_truncates_long_messages() {
+    let long_message = "x".repeat(1000);
+    let formatted = format_mcp_tool_call_progress_message(&progress_notification(
+        1.0,
+        None,
+        Some(&long_message),
+    ))
+    .expect("message should format");
+    assert_eq!(formatted.chars().count(), 256);
+}
+
+#[test]
+fn mcp_tool_progress_ignores_empty_and_non_finite() {
+    assert_eq!(
+        format_mcp_tool_call_progress_message(&progress_notification(f64::NAN, None, Some("   "),)),
+        None
+    );
+}
+
 #[tokio::test]
 async fn execute_mcp_tool_call_records_replayable_correlation() -> anyhow::Result<()> {
     let temp = tempdir()?;
@@ -166,6 +241,7 @@ async fn execute_mcp_tool_call_records_replayable_correlation() -> anyhow::Resul
         /*rewritten_arguments*/ None,
         /*metadata*/ None,
         /*request_meta*/ None,
+        /*progress_sender*/ None,
     )
     .await;
     assert!(

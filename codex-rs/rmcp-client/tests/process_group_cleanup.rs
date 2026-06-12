@@ -167,6 +167,7 @@ async fn shutdown_kills_initialized_stdio_server_with_in_flight_operation() -> R
                 Some(json!({ "sleep_after_ms": 300_000 })),
                 /*meta*/ None,
                 Some(Duration::from_secs(300)),
+                /*progress_notification*/ None,
             )
             .await
     });
