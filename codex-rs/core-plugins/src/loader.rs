@@ -1,4 +1,6 @@
 use crate::OPENAI_CURATED_MARKETPLACE_NAME;
+use crate::app_bundled_internal::is_app_bundled_plugin;
+use crate::app_bundled_internal::load_app_bundled_internal_hooks;
 use crate::manifest::PluginManifestHooks;
 use crate::manifest::PluginManifestPaths;
 use crate::manifest::load_plugin_manifest;
@@ -708,15 +710,42 @@ async fn load_plugin(
         }
         PluginLoadScope::HooksOnly => {}
     }
-    let (hook_sources, hook_load_warnings) = load_plugin_hooks(
-        &plugin_root,
-        &loaded_plugin_id,
-        &store.plugin_data_root(&loaded_plugin_id),
-        manifest_paths,
-    );
+    let plugin_data_root = store.plugin_data_root(&loaded_plugin_id);
+    // Hooks load from Desktop resources; runtime-variant plugin capabilities remain cache-backed.
+    let (hook_sources, hook_load_warnings) = if is_app_bundled_plugin(&loaded_plugin_id) {
+        select_app_bundled_hook_sources(
+            &loaded_plugin_id,
+            load_app_bundled_internal_hooks(&loaded_plugin_id, &plugin_data_root).await,
+        )
+    } else {
+        load_plugin_hooks(
+            &plugin_root,
+            &loaded_plugin_id,
+            &plugin_data_root,
+            manifest_paths,
+        )
+    };
     loaded_plugin.hook_sources = hook_sources;
     loaded_plugin.hook_load_warnings = hook_load_warnings;
     loaded_plugin
+}
+
+fn select_app_bundled_hook_sources(
+    plugin_id: &PluginId,
+    result: Result<Vec<PluginHookSource>, String>,
+) -> (Vec<PluginHookSource>, Vec<String>) {
+    match result {
+        Ok(sources) => (sources, Vec::new()),
+        Err(error) => {
+            warn!(
+                diagnostic_code = "app_bundled_internal_hook_load_failed",
+                plugin_id = %plugin_id.as_key(),
+                error,
+                "app-bundled internal hooks failed closed"
+            );
+            (Vec::new(), Vec::new())
+        }
+    }
 }
 
 fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginMcpServerConfig) {
@@ -924,6 +953,7 @@ pub fn load_plugin_hooks(
                     source_path: manifest_path.clone(),
                     source_relative_path: format!("plugin.json#hooks[{index}]"),
                     hooks: hooks_file.hooks.clone(),
+                    kind: Default::default(),
                 });
             }
         }
@@ -992,6 +1022,7 @@ fn append_plugin_hook_file(
         source_path: path.clone(),
         source_relative_path,
         hooks: parsed.hooks,
+        kind: Default::default(),
     });
 }
 

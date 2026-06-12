@@ -5,6 +5,8 @@ use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigRequirements;
 use codex_config::ConfigRequirementsToml;
+use codex_config::HookEventsToml;
+use codex_plugin::PluginHookSourceKind;
 use codex_plugin::PluginId;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
@@ -64,6 +66,50 @@ fn configured_plugins_from_stack_merges_user_layers() {
             ),
         ])
     );
+}
+
+#[test]
+fn app_bundled_discovery_failure_never_loads_cached_hooks() {
+    let plugin_id = PluginId::parse("computer-use@openai-bundled").expect("plugin id");
+
+    let (sources, warnings) = select_app_bundled_hook_sources(
+        &plugin_id,
+        Err("distribution discovery failed".to_string()),
+    );
+
+    assert!(sources.is_empty());
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn bundled_plugin_without_hooks_is_a_successful_empty_result() {
+    let plugin_id = PluginId::parse("computer-use@openai-bundled").expect("plugin id");
+
+    let (sources, warnings) = select_app_bundled_hook_sources(&plugin_id, Ok(Vec::new()));
+
+    assert!(sources.is_empty());
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn bundled_hook_sources_are_returned_unchanged() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let plugin_id = PluginId::parse("computer-use@openai-bundled").expect("plugin id");
+    let root = user_config_path(&temp_dir, "bundle-plugin");
+    let source = PluginHookSource {
+        plugin_id: plugin_id.clone(),
+        plugin_root: root.clone(),
+        plugin_data_root: user_config_path(&temp_dir, "plugin-data"),
+        source_path: root.join("hooks/hooks.json"),
+        source_relative_path: "hooks/hooks.json".to_string(),
+        hooks: HookEventsToml::default(),
+        kind: PluginHookSourceKind::AppBundledInternal,
+    };
+
+    let (sources, warnings) = select_app_bundled_hook_sources(&plugin_id, Ok(vec![source.clone()]));
+
+    assert_eq!(sources, vec![source]);
+    assert!(warnings.is_empty());
 }
 
 #[tokio::test]
