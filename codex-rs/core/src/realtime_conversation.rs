@@ -32,6 +32,7 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ConversationAudioParams;
+use codex_protocol::protocol::ConversationHandoffAppendParams;
 use codex_protocol::protocol::ConversationStartParams;
 use codex_protocol::protocol::ConversationStartTransport;
 use codex_protocol::protocol::ConversationTextParams;
@@ -63,11 +64,11 @@ use tracing::info;
 use tracing::warn;
 
 const AUDIO_IN_QUEUE_CAPACITY: usize = 256;
-const TEXT_IN_QUEUE_CAPACITY: usize = 64;
+const CLIENT_INPUT_QUEUE_CAPACITY: usize = 64;
 const HANDOFF_OUT_QUEUE_CAPACITY: usize = 64;
 const OUTPUT_EVENTS_QUEUE_CAPACITY: usize = 256;
 const REALTIME_STARTUP_CONTEXT_TOKEN_BUDGET: usize = 5_300;
-const REALTIME_ASSISTANT_OUTPUT_TOKEN_BUDGET: usize = 1_000;
+const REALTIME_OUTPUT_TOKEN_BUDGET: usize = 1_000;
 const STANDALONE_HANDOFF_ID: &str = "codex";
 const DEFAULT_REALTIME_MODEL: &str = "gpt-realtime-1.5";
 pub(crate) const REALTIME_USER_TEXT_PREFIX: &str = "[USER] ";
@@ -122,6 +123,11 @@ enum HandoffOutput {
         handoff_id: String,
         output_text: String,
     },
+}
+
+enum RealtimeClientInput {
+    Text(ConversationTextParams),
+    HandoffAppend(ConversationHandoffAppendParams),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -195,7 +201,7 @@ impl RealtimeResponseCreateQueue {
 struct RealtimeInputTask {
     writer: RealtimeWebsocketWriter,
     events: RealtimeWebsocketEvents,
-    text_rx: Receiver<ConversationTextParams>,
+    client_input_rx: Receiver<RealtimeClientInput>,
     handoff_output_rx: Receiver<HandoffOutput>,
     audio_rx: Receiver<RealtimeAudioFrame>,
     events_tx: Sender<RealtimeEvent>,
@@ -205,7 +211,7 @@ struct RealtimeInputTask {
 }
 
 struct RealtimeInputChannels {
-    text_rx: Receiver<ConversationTextParams>,
+    client_input_rx: Receiver<RealtimeClientInput>,
     handoff_output_rx: Receiver<HandoffOutput>,
     audio_rx: Receiver<RealtimeAudioFrame>,
 }
@@ -224,7 +230,7 @@ impl RealtimeHandoffState {
 #[allow(dead_code)]
 struct ConversationState {
     audio_tx: Sender<RealtimeAudioFrame>,
-    text_tx: Sender<ConversationTextParams>,
+    client_input_tx: Sender<RealtimeClientInput>,
     session_kind: RealtimeSessionKind,
     handoff: RealtimeHandoffState,
     input_task: JoinHandle<()>,
@@ -303,8 +309,8 @@ impl RealtimeConversationManager {
 
         let (audio_tx, audio_rx) =
             async_channel::bounded::<RealtimeAudioFrame>(AUDIO_IN_QUEUE_CAPACITY);
-        let (text_tx, text_rx) =
-            async_channel::bounded::<ConversationTextParams>(TEXT_IN_QUEUE_CAPACITY);
+        let (client_input_tx, client_input_rx) =
+            async_channel::bounded::<RealtimeClientInput>(CLIENT_INPUT_QUEUE_CAPACITY);
         let (handoff_output_tx, handoff_output_rx) =
             async_channel::bounded::<HandoffOutput>(HANDOFF_OUT_QUEUE_CAPACITY);
         let (events_tx, events_rx) =
@@ -313,7 +319,7 @@ impl RealtimeConversationManager {
         let realtime_active = Arc::new(AtomicBool::new(true));
         let handoff = RealtimeHandoffState::new(handoff_output_tx, session_kind);
         let input_channels = RealtimeInputChannels {
-            text_rx,
+            client_input_rx,
             handoff_output_rx,
             audio_rx,
         };
@@ -354,7 +360,7 @@ impl RealtimeConversationManager {
             let task = spawn_realtime_input_task(RealtimeInputTask {
                 writer: connection.writer(),
                 events: connection.events(),
-                text_rx: input_channels.text_rx,
+                client_input_rx: input_channels.client_input_rx,
                 handoff_output_rx: input_channels.handoff_output_rx,
                 audio_rx: input_channels.audio_rx,
                 events_tx,
@@ -368,7 +374,7 @@ impl RealtimeConversationManager {
         let mut guard = self.state.lock().await;
         *guard = Some(ConversationState {
             audio_tx,
-            text_tx,
+            client_input_tx,
             session_kind,
             handoff,
             input_task: task,
@@ -446,7 +452,7 @@ impl RealtimeConversationManager {
             let guard = self.state.lock().await;
             guard
                 .as_ref()
-                .map(|state| (state.text_tx.clone(), state.session_kind))
+                .map(|state| (state.client_input_tx.clone(), state.session_kind))
         };
 
         let Some((sender, session_kind)) = sender else {
@@ -460,10 +466,41 @@ impl RealtimeConversationManager {
                 prefix_realtime_text(params.text, REALTIME_USER_TEXT_PREFIX, session_kind);
         }
         sender
-            .send(params)
+            .send(RealtimeClientInput::Text(params))
             .await
             .map_err(|_| CodexErr::InvalidRequest("conversation is not running".to_string()))?;
         Ok(())
+    }
+
+    pub(crate) async fn handoff_append(
+        &self,
+        params: ConversationHandoffAppendParams,
+    ) -> CodexResult<()> {
+        let (client_input_tx, session_kind) = {
+            let guard = self.state.lock().await;
+            let Some(state) = guard.as_ref() else {
+                return Err(CodexErr::InvalidRequest(
+                    "conversation is not running".to_string(),
+                ));
+            };
+            (state.client_input_tx.clone(), state.session_kind)
+        };
+        if session_kind != RealtimeSessionKind::V1 {
+            return Err(CodexErr::InvalidRequest(
+                "conversation handoff append is only supported for realtime V1".to_string(),
+            ));
+        }
+        if truncate_realtime_text_to_token_budget(&params.output_text, REALTIME_OUTPUT_TOKEN_BUDGET)
+            != params.output_text
+        {
+            return Err(CodexErr::InvalidRequest(format!(
+                "realtime handoff output exceeds the {REALTIME_OUTPUT_TOKEN_BUDGET}-token limit"
+            )));
+        }
+        client_input_tx
+            .send(RealtimeClientInput::HandoffAppend(params))
+            .await
+            .map_err(|_| CodexErr::InvalidRequest("conversation is not running".to_string()))
     }
 
     pub(crate) async fn handoff_out(&self, output_text: String) -> CodexResult<()> {
@@ -501,7 +538,7 @@ impl RealtimeConversationManager {
                 HandoffOutput::StandaloneAssistantOutput {
                     output_text: truncate_realtime_text_to_token_budget(
                         &output_text,
-                        REALTIME_ASSISTANT_OUTPUT_TOKEN_BUDGET,
+                        REALTIME_OUTPUT_TOKEN_BUDGET,
                     ),
                 }
             }
@@ -1089,6 +1126,17 @@ pub(crate) async fn handle_text(
     }
 }
 
+pub(crate) async fn handle_handoff_append(
+    sess: &Arc<Session>,
+    sub_id: String,
+    params: ConversationHandoffAppendParams,
+) {
+    if let Err(err) = sess.conversation.handoff_append(params).await {
+        error!("failed to append realtime handoff: {err}");
+        send_conversation_error(sess, sub_id, err.to_string(), CodexErrorInfo::BadRequest).await;
+    }
+}
+
 pub(crate) async fn handle_close(sess: &Arc<Session>, sub_id: String) {
     end_realtime_conversation(sess, sub_id, RealtimeConversationEnd::Requested).await;
 }
@@ -1158,7 +1206,7 @@ fn spawn_webrtc_sideband_input_task(input: RealtimeWebrtcSidebandInputTask) -> J
         run_realtime_input_task(RealtimeInputTask {
             writer: connection.writer(),
             events: connection.events(),
-            text_rx: input_channels.text_rx,
+            client_input_rx: input_channels.client_input_rx,
             handoff_output_rx: input_channels.handoff_output_rx,
             audio_rx: input_channels.audio_rx,
             events_tx,
@@ -1174,7 +1222,7 @@ async fn run_realtime_input_task(input: RealtimeInputTask) {
     let RealtimeInputTask {
         writer,
         events,
-        text_rx,
+        client_input_rx,
         handoff_output_rx,
         audio_rx,
         events_tx,
@@ -1188,10 +1236,10 @@ async fn run_realtime_input_task(input: RealtimeInputTask) {
 
     loop {
         let result = tokio::select! {
-            // Text input that should be sent into realtime.
-            text = text_rx.recv() => {
-                handle_text_input(
-                    text,
+            // Client-controlled input that should be sent into realtime in request order.
+            client_input = client_input_rx.recv() => {
+                handle_client_input(
+                    client_input,
                     &writer,
                     &events_tx,
                 )
@@ -1234,19 +1282,28 @@ async fn run_realtime_input_task(input: RealtimeInputTask) {
     }
 }
 
-async fn handle_text_input(
-    params: Result<ConversationTextParams, RecvError>,
+async fn handle_client_input(
+    input: Result<RealtimeClientInput, RecvError>,
     writer: &RealtimeWebsocketWriter,
     events_tx: &Sender<RealtimeEvent>,
 ) -> anyhow::Result<()> {
-    let params = params.context("text input channel closed")?;
+    let input = input.context("client input channel closed")?;
 
-    if let Err(err) = writer
-        .send_conversation_item_create(params.text, params.role)
-        .await
-    {
+    let result = match input {
+        RealtimeClientInput::Text(params) => {
+            writer
+                .send_conversation_item_create(params.text, params.role)
+                .await
+        }
+        RealtimeClientInput::HandoffAppend(params) => {
+            writer
+                .send_conversation_handoff_append(params.handoff_id, params.output_text)
+                .await
+        }
+    };
+    if let Err(err) = result {
         let mapped_error = map_api_error(err);
-        warn!("failed to send input text: {mapped_error}");
+        warn!("failed to send client input: {mapped_error}");
         let _ = events_tx
             .send(RealtimeEvent::Error(mapped_error.to_string()))
             .await;

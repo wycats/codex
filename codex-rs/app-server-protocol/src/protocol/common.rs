@@ -819,6 +819,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadRealtimeAppendTextResponse,
     },
+    #[experimental("thread/realtime/appendHandoff")]
+    ThreadRealtimeAppendHandoff => "thread/realtime/appendHandoff" {
+        params: v2::ThreadRealtimeAppendHandoffParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadRealtimeAppendHandoffResponse,
+    },
     #[experimental("thread/realtime/stop")]
     ThreadRealtimeStop => "thread/realtime/stop" {
         params: v2::ThreadRealtimeStopParams,

@@ -168,6 +168,7 @@ Example with notification opt-out:
 - `thread/realtime/start` — start a thread-scoped realtime session (experimental); pass `outputModality: "text"` or `outputModality: "audio"` to choose model output, and optionally pass `model` and `version` to override configured realtime selection for this session only. Returns `{}` and streams `thread/realtime/*` notifications. Omit `transport` for the websocket transport, or pass `{ "type": "webrtc", "sdp": "..." }` to create a WebRTC session from a browser-generated SDP offer; the remote answer SDP is emitted as `thread/realtime/sdp`.
 - `thread/realtime/appendAudio` — append an input audio chunk to the active realtime session (experimental); returns `{}`.
 - `thread/realtime/appendText` — append text input to the active realtime session with a required `role` of `user` or `developer` (experimental); returns `{}`. Older clients that omit `role` default to `user`.
+- `thread/realtime/appendHandoff` — append caller-controlled output to a V1 realtime handoff by `handoffId` (experimental); returns `{}`. The `outputText` is forwarded unchanged as `conversation.handoff.append` when it fits the 1,000-token limit. V2 sessions and oversized output emit an asynchronous `error` notification because realtime input requests are accepted before core processes them.
 - `thread/realtime/stop` — stop the active realtime session for the thread (experimental); returns `{}`.
 - `review/start` — kick off Codex’s automated reviewer for a thread; responds like `turn/start` and emits `item/started`/`item/completed` notifications with `enteredReviewMode` and `exitedReviewMode` items, plus a final assistant `agentMessage` containing the review.
 - `command/exec` — run a single command under the server sandbox without starting a thread/turn (handy for utilities and validation).
@@ -859,6 +860,32 @@ await pc.setRemoteDescription({
   sdp: notification.params.sdp,
 });
 ```
+
+### Example: Control realtime context and handoff output
+
+Use a developer-role `thread/realtime/appendText` request to add context without
+presenting it as user input. For a V1 session, use
+`thread/realtime/appendHandoff` with the `handoffId` from the corresponding
+`thread/realtime/itemAdded` notification to append caller-controlled output.
+
+```json
+{ "method": "thread/realtime/appendText", "id": 41, "params": {
+    "threadId": "thr_123",
+    "role": "developer",
+    "text": "The background task reached the test phase."
+} }
+{ "id": 41, "result": {} }
+{ "method": "thread/realtime/appendHandoff", "id": 42, "params": {
+    "threadId": "thr_123",
+    "handoffId": "handoff_456",
+    "outputText": "All tests passed."
+} }
+{ "id": 42, "result": {} }
+```
+
+The direct handoff API does not disable Codex's automatic handoff routing or
+worker-output forwarding. Clients that inject controlled results must avoid
+also forwarding the same worker output through the automatic path.
 
 ### Example: Interrupt an active turn
 

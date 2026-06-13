@@ -404,6 +404,12 @@ pub struct ConversationTextParams {
     pub role: ConversationTextRole,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConversationHandoffAppendParams {
+    pub handoff_id: String,
+    pub output_text: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
@@ -508,6 +514,9 @@ pub enum Op {
 
     /// Send text input to the running realtime conversation stream.
     RealtimeConversationText(ConversationTextParams),
+
+    /// Append output to a V1 realtime handoff.
+    RealtimeConversationHandoffAppend(ConversationHandoffAppendParams),
 
     /// Close the running realtime conversation stream.
     RealtimeConversationClose,
@@ -762,6 +771,7 @@ impl Op {
             Self::RealtimeConversationStart(_) => "realtime_conversation_start",
             Self::RealtimeConversationAudio(_) => "realtime_conversation_audio",
             Self::RealtimeConversationText(_) => "realtime_conversation_text",
+            Self::RealtimeConversationHandoffAppend(_) => "realtime_conversation_handoff_append",
             Self::RealtimeConversationClose => "realtime_conversation_close",
             Self::RealtimeConversationListVoices => "realtime_conversation_list_voices",
             Self::UserInput { .. } => "user_input",
