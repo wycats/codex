@@ -73,6 +73,7 @@ pub struct InitializeResponse {
 pub struct EnvironmentInfo {
     pub shell: ShellInfo,
     /// Native path syntax used by this environment.
+    #[serde(default = "PathConvention::native")]
     pub path_convention: PathConvention,
 }
 
@@ -526,6 +527,28 @@ mod tests {
                 },
                 "pathConvention": "windows",
             })
+        );
+    }
+
+    #[test]
+    fn environment_info_defaults_path_convention_for_legacy_servers() {
+        let info: EnvironmentInfo = serde_json::from_value(serde_json::json!({
+            "shell": {
+                "name": "bash",
+                "path": "/bin/bash",
+            },
+        }))
+        .expect("legacy environment info should deserialize");
+
+        assert_eq!(
+            info,
+            EnvironmentInfo {
+                shell: ShellInfo {
+                    name: "bash".to_string(),
+                    path: "/bin/bash".to_string(),
+                },
+                path_convention: PathConvention::native(),
+            }
         );
     }
 
