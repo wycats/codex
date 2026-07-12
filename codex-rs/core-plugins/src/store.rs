@@ -21,6 +21,7 @@ pub const PLUGINS_CACHE_DIR: &str = "plugins/cache";
 pub const PLUGINS_DATA_DIR: &str = "plugins/data";
 const REMOTE_PLUGIN_INSTALL_METADATA_FILE: &str = ".codex-remote-plugin-install.json";
 const REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION: u8 = 1;
+const PLUGIN_INSTALL_GENERATION_FILE: &str = ".codex-install-generation";
 
 #[derive(Debug, Deserialize, Serialize)]
 struct RemotePluginInstallMetadata {
@@ -121,6 +122,22 @@ impl PluginStore {
     pub fn active_plugin_root(&self, plugin_id: &PluginId) -> Option<AbsolutePathBuf> {
         self.active_plugin_version(plugin_id)
             .map(|plugin_version| self.plugin_root(plugin_id, &plugin_version))
+    }
+
+    pub(crate) fn active_plugin_root_and_generation(
+        &self,
+        plugin_id: &PluginId,
+    ) -> Option<(AbsolutePathBuf, Option<String>)> {
+        let root = self.active_plugin_root(plugin_id)?;
+        let generation = fs::read_to_string(
+            self.plugin_base_root(plugin_id)
+                .join(PLUGIN_INSTALL_GENERATION_FILE)
+                .as_path(),
+        )
+        .ok()
+        .map(|generation| generation.trim().to_string())
+        .filter(|generation| !generation.is_empty());
+        Some((root, generation))
     }
 
     pub fn is_installed(&self, plugin_id: &PluginId) -> bool {
@@ -548,6 +565,18 @@ fn replace_plugin_root_atomically(
     let staged_root = staged_dir.path().join(plugin_dir_name);
     let staged_version_root = staged_root.join(plugin_version);
     copy_dir_recursive(source, &staged_version_root)?;
+    let install_generation = staged_dir
+        .path()
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| {
+            PluginStoreError::Invalid("plugin staging path has no valid generation".to_string())
+        })?;
+    fs::write(
+        staged_root.join(PLUGIN_INSTALL_GENERATION_FILE),
+        install_generation,
+    )
+    .map_err(|err| PluginStoreError::io("failed to write plugin install generation", err))?;
     if let InstallManifest::Fallback(contents) = manifest {
         // Inject the generated manifest into Store's existing atomic copy so install does not
         // mutate the original source or require a second staging directory.
@@ -569,6 +598,11 @@ fn replace_plugin_root_atomically(
         fs::rename(&staged_version_root, &target_version_root).map_err(|err| {
             PluginStoreError::io("failed to activate updated plugin cache version", err)
         })?;
+        fs::write(
+            target_root.join(PLUGIN_INSTALL_GENERATION_FILE),
+            install_generation,
+        )
+        .map_err(|err| PluginStoreError::io("failed to write plugin install generation", err))?;
         remove_old_plugin_versions(target_root, plugin_version)?;
         return Ok(());
     }

@@ -90,7 +90,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_plugins::PluginSkillRoot;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -402,6 +401,7 @@ struct LoadedPluginsCache {
 #[derive(Clone, PartialEq, Eq)]
 struct PluginLoadCacheKey {
     configured_plugins: HashMap<String, PluginConfig>,
+    installed_plugin_artifacts: HashMap<String, Option<(AbsolutePathBuf, Option<String>)>>,
     skill_config_rules: SkillConfigRules,
     remote_global_catalog_active: bool,
 }
@@ -409,14 +409,23 @@ struct PluginLoadCacheKey {
 impl PluginLoadCacheKey {
     fn from_config(
         config: &PluginsConfigInput,
-        codex_home: &Path,
+        store: &PluginStore,
         remote_global_catalog_active: bool,
     ) -> Self {
+        let configured_plugins =
+            configured_plugins_from_stack(&config.config_layer_stack, store.codex_home().as_path());
+        let installed_plugin_artifacts = configured_plugins
+            .keys()
+            .map(|plugin_key| {
+                let active_artifact = PluginId::parse(plugin_key)
+                    .ok()
+                    .and_then(|plugin_id| store.active_plugin_root_and_generation(&plugin_id));
+                (plugin_key.clone(), active_artifact)
+            })
+            .collect();
         Self {
-            configured_plugins: configured_plugins_from_stack(
-                &config.config_layer_stack,
-                codex_home,
-            ),
+            configured_plugins,
+            installed_plugin_artifacts,
             skill_config_rules: skill_config_rules_from_stack(&config.config_layer_stack),
             remote_global_catalog_active,
         }
@@ -528,7 +537,7 @@ impl PluginsManager {
         }
         let key = PluginLoadCacheKey::from_config(
             config,
-            self.codex_home.as_path(),
+            &self.store,
             self.remote_global_catalog_active(config),
         );
         self.loaded_plugins_cache
@@ -560,11 +569,8 @@ impl PluginsManager {
         }
 
         let remote_global_catalog_active = self.remote_global_catalog_active(config);
-        let cache_key = PluginLoadCacheKey::from_config(
-            config,
-            self.codex_home.as_path(),
-            remote_global_catalog_active,
-        );
+        let cache_key =
+            PluginLoadCacheKey::from_config(config, &self.store, remote_global_catalog_active);
         if !force_reload && let Some(plugins) = self.cached_loaded_plugins(&cache_key) {
             return self.resolve_loaded_plugins_for_auth(plugins);
         }

@@ -130,7 +130,14 @@ impl SkillsService {
     ) -> HostSkillsSnapshot {
         let roots = self.skill_roots_for_config(input, fs).await;
         let skill_config_rules = skill_config_rules_from_stack(&input.config_layer_stack);
-        let cache_key = config_skills_cache_key(&roots, &skill_config_rules);
+        let cache_key = config_skills_cache_key(
+            &roots,
+            &skill_config_rules,
+            input
+                .plugin_skill_snapshots
+                .as_ref()
+                .map(PluginSkillSnapshots::generation),
+        );
         if let Some(snapshot) = self.cached_snapshot_for_config(&cache_key) {
             return snapshot;
         }
@@ -272,6 +279,7 @@ impl SkillsService {
 struct ConfigSkillsCacheKey {
     roots: Vec<(AbsolutePathBuf, u8, Option<String>, Option<String>)>,
     skill_config_rules: SkillConfigRules,
+    plugin_snapshot_generation: Option<u64>,
 }
 
 pub fn bundled_skills_enabled_from_stack(
@@ -299,6 +307,7 @@ pub fn bundled_skills_enabled_from_stack(
 fn config_skills_cache_key(
     roots: &[SkillRoot],
     skill_config_rules: &SkillConfigRules,
+    plugin_snapshot_generation: Option<u64>,
 ) -> ConfigSkillsCacheKey {
     ConfigSkillsCacheKey {
         roots: roots
@@ -319,6 +328,7 @@ fn config_skills_cache_key(
             })
             .collect(),
         skill_config_rules: skill_config_rules.clone(),
+        plugin_snapshot_generation,
     }
 }
 

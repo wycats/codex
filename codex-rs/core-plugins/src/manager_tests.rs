@@ -17,6 +17,7 @@ use crate::remote::REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME;
 use crate::remote::RecommendedPlugin;
 use crate::remote::RemoteInstalledPlugin;
 use crate::startup_sync::curated_plugins_repo_path;
+use crate::store::PluginStore;
 use crate::test_support::TEST_CURATED_PLUGIN_CACHE_VERSION;
 use crate::test_support::TEST_CURATED_PLUGIN_SHA;
 use crate::test_support::load_plugins_config as load_plugins_config_input;
@@ -2542,12 +2543,148 @@ async fn skills_service_reuses_skills_parsed_during_plugin_load() {
     );
 }
 
+#[tokio::test]
+async fn external_plugin_cache_replacement_refreshes_skills_and_mcp_together() {
+    let codex_home = TempDir::new().unwrap();
+    let codex_home_abs = codex_home.path().to_path_buf().abs();
+    let source = TempDir::new().unwrap();
+    let plugin_source = source.path().join("sample");
+    let write_source = |skill_description: &str, mcp_command: &str| {
+        write_file(
+            &plugin_source.join(".codex-plugin/plugin.json"),
+            r#"{"name":"sample"}"#,
+        );
+        write_file(
+            &plugin_source.join("skills/search/SKILL.md"),
+            &format!("---\nname: search\ndescription: {skill_description}\n---\n"),
+        );
+        write_file(
+            &plugin_source.join(".mcp.json"),
+            &format!(
+                r#"{{
+  "mcpServers": {{
+    "sample": {{
+      "command": "{mcp_command}"
+    }}
+  }}
+}}"#,
+            ),
+        );
+    };
+    write_file(
+        &codex_home.path().join(CONFIG_TOML_FILE),
+        &plugin_config_toml(/*enabled*/ true, /*plugins_feature_enabled*/ true),
+    );
+    let plugin_id = PluginId::parse("sample@test").expect("valid plugin id");
+    let external_store = PluginStore::new(codex_home.path().to_path_buf());
+    write_source("first version", "sample-mcp-v1");
+    external_store
+        .install_with_version(
+            AbsolutePathBuf::try_from(plugin_source.clone()).unwrap(),
+            plugin_id.clone(),
+            "1.0.0".to_string(),
+        )
+        .expect("install first plugin version");
+
+    let config = load_config(codex_home.path(), codex_home.path()).await;
+    let manager = PluginsManager::new(codex_home.path().to_path_buf());
+    let skills_service = SkillsService::new(
+        codex_home_abs.clone(),
+        /*bundled_skills_enabled*/ false,
+    );
+    let first_outcome = manager.plugins_for_config(&config).await;
+    let first_skills = skills_service
+        .snapshot_for_config(
+            &SkillsLoadInput::new(
+                codex_home_abs.clone(),
+                first_outcome.effective_plugin_skill_roots(),
+                config.config_layer_stack.clone(),
+                /*bundled_skills_enabled*/ false,
+            )
+            .with_plugin_skill_snapshots(manager.plugin_skill_snapshots_for_config(&config)),
+            /*fs*/ None,
+        )
+        .await;
+
+    write_source("second version", "sample-mcp-v2");
+    external_store
+        .install_with_version(
+            AbsolutePathBuf::try_from(plugin_source).unwrap(),
+            plugin_id,
+            "1.0.0".to_string(),
+        )
+        .expect("replace plugin from an external process");
+
+    let second_outcome = manager.plugins_for_config(&config).await;
+    let second_skills = skills_service
+        .snapshot_for_config(
+            &SkillsLoadInput::new(
+                codex_home_abs,
+                second_outcome.effective_plugin_skill_roots(),
+                config.config_layer_stack.clone(),
+                /*bundled_skills_enabled*/ false,
+            )
+            .with_plugin_skill_snapshots(manager.plugin_skill_snapshots_for_config(&config)),
+            /*fs*/ None,
+        )
+        .await;
+
+    let summarize = |outcome: &PluginLoadOutcome,
+                     skills: &codex_core_skills::HostSkillsSnapshot| {
+        let plugin = &outcome.plugins()[0];
+        let mcp_command = match &plugin.mcp_servers["sample"].transport {
+            McpServerTransportConfig::Stdio { command, .. } => command.clone(),
+            transport => panic!("expected stdio transport, got {transport:?}"),
+        };
+        (
+            plugin.root.as_path().to_path_buf(),
+            plugin.skill_roots.clone(),
+            mcp_command,
+            skills
+                .outcome()
+                .skills
+                .iter()
+                .map(|skill| skill.description.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        summarize(&first_outcome, &first_skills),
+        (
+            codex_home.path().join("plugins/cache/test/sample/1.0.0"),
+            vec![
+                codex_home
+                    .path()
+                    .join("plugins/cache/test/sample/1.0.0/skills")
+                    .abs()
+            ],
+            "sample-mcp-v1".to_string(),
+            vec!["first version".to_string()],
+        )
+    );
+    assert_eq!(
+        summarize(&second_outcome, &second_skills),
+        (
+            codex_home.path().join("plugins/cache/test/sample/1.0.0"),
+            vec![
+                codex_home
+                    .path()
+                    .join("plugins/cache/test/sample/1.0.0/skills")
+                    .abs()
+            ],
+            "sample-mcp-v2".to_string(),
+            vec!["second version".to_string()],
+        )
+    );
+}
+
 #[test]
 fn loaded_plugins_cache_invalidation_rejects_stale_load_completion() {
     let codex_home = TempDir::new().unwrap();
     let manager = PluginsManager::new(codex_home.path().to_path_buf());
     let cache_key = PluginLoadCacheKey {
         configured_plugins: HashMap::new(),
+        installed_plugin_artifacts: HashMap::new(),
         skill_config_rules: SkillConfigRules::default(),
         remote_global_catalog_active: false,
     };
