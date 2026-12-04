@@ -52,14 +52,24 @@ impl InProcessTransportFactory for QuietServer {
         let server = self.clone();
         let disconnect = self.disconnect.clone();
         async move {
-            let (client, peer) = tokio::io::duplex(4096);
+            let (client, mut client_wire) = tokio::io::duplex(4096);
+            let (mut server_wire, peer) = tokio::io::duplex(4096);
+            // Drop the wire rather than cancelling the service: service cancellation
+            // can send a normal MCP error before closing, which is not transport loss.
             tokio::spawn(async move {
-                let service = server.serve(peer).await.expect("serve quiet peer");
-                let cancellation = service.cancellation_token();
                 tokio::select! {
-                    () = disconnect.cancelled() => cancellation.cancel(),
-                    result = service.waiting() => { result.expect("quiet peer exits"); }
+                    () = disconnect.cancelled() => {},
+                    _ = tokio::io::copy_bidirectional(&mut client_wire, &mut server_wire) => {},
                 }
+            });
+            tokio::spawn(async move {
+                server
+                    .serve(peer)
+                    .await
+                    .expect("serve quiet peer")
+                    .waiting()
+                    .await
+                    .expect("quiet peer exits");
             });
             Ok(client)
         }
