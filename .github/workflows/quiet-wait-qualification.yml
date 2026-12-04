@@ -1,0 +1,70 @@
+name: Quiet wait qualification
+
+on:
+  push:
+    branches: [wycats/quiet-collaboration-wait-20261203]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: github.repository == 'wycats/codex'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "3"
+      RUST_MIN_STACK: "8388608"
+    defaults:
+      run:
+        working-directory: codex-rs
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
+        with:
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532
+        with:
+          tool: cargo-nextest
+      - name: Record source and platform
+        run: |
+          mkdir -p ../qualification
+          git rev-parse HEAD | tee ../qualification/source.txt
+          uname -a | tee ../qualification/platform.txt
+          rustc -vV | tee ../qualification/rustc.txt
+          df -h . | tee ../qualification/disk-before.txt
+      - name: Generate config schema from the actual types
+        run: |
+          set -o pipefail
+          cargo run --locked -p codex-config-schema --bin codex-write-config-schema 2>&1 | tee ../qualification/schema.log
+          git diff -- core/config.schema.json > ../qualification/config-schema.patch
+      - name: Run config and MCP unit suites
+        run: |
+          set -o pipefail
+          cargo nextest run --locked -p codex-config -p codex-mcp --lib --no-fail-fast --retries 0 --test-threads 3 2>&1 | tee ../qualification/tests.log
+      - name: Check changed crates with Clippy
+        run: |
+          set -o pipefail
+          cargo clippy --locked -p codex-config -p codex-mcp --tests 2>&1 | tee ../qualification/clippy.log
+      - name: Record final footprint
+        if: always()
+        run: |
+          df -h . > ../qualification/disk-after.txt
+          du -sk target > ../qualification/target-size.txt || true
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always()
+        with:
+          name: quiet-wait-macos-evidence
+          path: |
+            qualification/
+            codex-rs/core/config.schema.json
+            codex-rs/target/nextest/default/junit.xml
+          retention-days: 14
