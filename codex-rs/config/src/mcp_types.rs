@@ -78,6 +78,18 @@ impl fmt::Display for McpServerDisabledReason {
     }
 }
 
+/// Deadline policy selected by the owner of an MCP server registration.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolTimeoutPolicy {
+    /// Use the server's configured timeout (300 seconds when omitted).
+    #[default]
+    Server,
+    /// Wait until the call returns or is cancelled, unless the caller supplies a deadline.
+    /// This does not retry requests or suppress errors.
+    NoDeadline,
+}
+
 /// Per-tool settings for a single MCP server tool.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -89,6 +101,10 @@ pub struct McpServerToolConfig {
     /// Token budget for this tool's output, before the standard 20% serialization allowance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_token_limit: Option<NonZeroUsize>,
+
+    /// Deadline policy for this exact tool. Other tools retain the server timeout.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub timeout_policy: McpToolTimeoutPolicy,
 }
 
 impl McpServerToolConfig {

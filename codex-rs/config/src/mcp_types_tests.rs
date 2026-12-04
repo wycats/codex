@@ -573,6 +573,7 @@ fn deserialize_server_config_with_default_tool_approval_mode() {
         Some(&McpServerToolConfig {
             approval_mode: Some(AppToolApproval::Prompt),
             output_token_limit: std::num::NonZeroUsize::new(30_000),
+            ..Default::default()
         })
     );
 
@@ -594,6 +595,40 @@ fn deserialize_rejects_nonpositive_mcp_tool_output_limits() {
         let error = toml::from_str::<McpServerConfig>(&config)
             .expect_err("MCP tool output limit must be positive");
         assert!(error.to_string().contains("output_token_limit"));
+    }
+}
+
+#[test]
+fn deserialize_and_round_trip_per_tool_timeout_policy() {
+    let config: McpServerConfig = toml::from_str(
+        r#"
+            command = "collaboration"
+            tool_timeout_sec = 300
+            [tools.wait_assignments]
+            timeout_policy = "no_deadline"
+            [tools.start_assignment]
+            approval_mode = "prompt"
+        "#,
+    )
+    .expect("explicit tool policy");
+    assert_eq!(
+        config.tools["wait_assignments"].timeout_policy,
+        McpToolTimeoutPolicy::NoDeadline
+    );
+    assert_eq!(
+        config.tools["start_assignment"].timeout_policy,
+        McpToolTimeoutPolicy::Server
+    );
+    let serialized = toml::to_string(&config).expect("serialize policy");
+    assert_eq!(
+        toml::from_str::<McpServerConfig>(&serialized).expect("round trip"),
+        config
+    );
+    for value in ["\"unlimited\"", "0", "false"] {
+        let text = format!(
+            "command = \"collaboration\"\n[tools.wait_assignments]\ntimeout_policy = {value}\n"
+        );
+        assert!(toml::from_str::<McpServerConfig>(&text).is_err());
     }
 }
 

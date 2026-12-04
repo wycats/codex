@@ -151,5 +151,6 @@ pub(crate) mod server;
 mod server_key;
 mod tool_catalog_cache;
 mod tool_request_meta;
+mod tool_timeout;
 pub(crate) mod tools;
 mod trusted_access;

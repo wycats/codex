@@ -440,7 +440,7 @@ impl PreparedMcpCall {
 
     /// Runs irreversible call preparation and execution under the authority of
     /// this call's captured catalog and the extensions owned by the Codex session.
-    /// A caller-supplied timeout can further restrict the server's configured timeout.
+    /// A caller-supplied timeout can further restrict the tool's configured deadline policy.
     pub async fn call_with_preparation<F, Fut>(
         &self,
         requested_timeout: Option<Duration>,
@@ -466,12 +466,13 @@ impl PreparedMcpCall {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Option<JsonValue>, Option<JsonValue>)>>,
     {
-        let effective_timeout = match (self.client.tool_timeout, requested_timeout) {
-            (Some(server_timeout), Some(requested_timeout)) => {
-                Some(server_timeout.min(requested_timeout))
-            }
-            (server_timeout, requested_timeout) => server_timeout.or(requested_timeout),
-        };
+        let effective_timeout = crate::tool_timeout::effective_tool_timeout(
+            Some(&self.config),
+            self.server_key(),
+            self.tool_info().tool.name.as_ref(),
+            self.client.tool_timeout,
+            requested_timeout,
+        );
         let server_name = self.server_name();
         let tool_name = self.tool_info().tool.name.to_string();
         let operation =

@@ -1542,12 +1542,13 @@ impl McpConnectionSet {
             client
         };
 
-        let effective_timeout = match (view.tool_timeout, requested_timeout) {
-            (Some(server_timeout), Some(requested_timeout)) => {
-                Some(server_timeout.min(requested_timeout))
-            }
-            (server_timeout, requested_timeout) => server_timeout.or(requested_timeout),
-        };
+        let effective_timeout = crate::tool_timeout::effective_tool_timeout(
+            self.config.as_deref(),
+            server_key,
+            tool,
+            view.tool_timeout,
+            requested_timeout,
+        );
         // Direct callers cannot set host-owned authority, even for unlisted tools.
         if let Some(serde_json::Value::Object(metadata)) = meta.as_mut() {
             metadata.remove(ENTITLEMENT_CONTEXT_KEY);
